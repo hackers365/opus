@@ -80,7 +80,7 @@ func TestReconstructionWithoutQuantization(t *testing.T) {
 		var srcs [2][]float32
 		srcs[0] = preemphasisChannel(mode, pcm[0], 0, &state)
 		res, _, err := analyzeFrame(
-			mode, pcm, srcs, 0, maxBands, &state, &mdctScratch, &fftScratch, false, false, 0, 0, 0,
+			mode, pcm, frameLength, srcs, 0, maxBands, &state, &mdctScratch, &fftScratch, false, false, 0, 0, 0,
 			[2][maxBands]float32{}, false)
 		require.NoErrorf(t, err, "frame %d", frame)
 

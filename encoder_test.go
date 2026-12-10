@@ -104,6 +104,90 @@ func TestEncodeS16LERoundTrip(t *testing.T) {
 	assert.Greater(t, vectorEnergyFloat32(out), 1e-6)
 }
 
+func TestEncode24kHz(t *testing.T) {
+	const rate = 24000
+	const frame = rate / 50
+	for _, tc := range []struct {
+		name     string
+		channels int
+	}{{"mono", 1}, {"stereo", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := []EncoderOption{WithSampleRate(rate), WithChannels(tc.channels), WithBitrate(96000)}
+			enc, err := NewEncoder(opts...)
+			require.NoError(t, err)
+			encBytes, err := NewEncoder(opts...)
+			require.NoError(t, err)
+			encInt16, err := NewEncoder(opts...)
+			require.NoError(t, err)
+			decoder, err := NewDecoderWithOutput(rate, tc.channels)
+			require.NoError(t, err)
+
+			pcm := make([]float32, frame*tc.channels)
+			s16le := make([]byte, len(pcm)*2)
+			s16 := make([]int16, len(pcm))
+			decoded := make([]float32, len(pcm))
+			packet := make([]byte, 512)
+			bytePacket := make([]byte, len(packet))
+			_, err = enc.EncodeFloat32(pcm[:len(pcm)-1], packet)
+			require.ErrorIs(t, err, errInvalidFrameSize)
+			_, err = enc.EncodeFloat32(pcm, packet[:1])
+			require.ErrorIs(t, err, errOutBufferTooSmall)
+			_, err = encBytes.Encode(s16le[:len(s16le)-2], bytePacket)
+			require.ErrorIs(t, err, errInvalidFrameSize)
+			_, err = encInt16.EncodeInt16(s16[:len(s16)-1], bytePacket)
+			require.ErrorIs(t, err, errInvalidFrameSize)
+
+			frequencies := [2]float64{1000, 9000}
+			for f := range 8 {
+				for i := range frame {
+					for ch := range tc.channels {
+						phase := 2 * math.Pi * frequencies[ch] * float64(f*frame+i) / rate
+						sample := int16(16000 * math.Sin(phase))
+						offset := i*tc.channels + ch
+						binary.LittleEndian.PutUint16(s16le[2*offset:], uint16(sample)) //nolint:gosec // signed PCM bits.
+						pcm[offset] = float32(sample) / 32768
+						s16[offset] = sample
+					}
+				}
+				n, encodeErr := enc.EncodeFloat32(pcm, packet)
+				require.NoError(t, encodeErr)
+				m, encodeErr := encBytes.Encode(s16le, bytePacket)
+				require.NoError(t, encodeErr)
+				require.Equal(t, packet[:n], bytePacket[:m])
+				m, encodeErr = encInt16.EncodeInt16(s16, bytePacket)
+				require.NoError(t, encodeErr)
+				require.Equal(t, packet[:n], bytePacket[:m])
+				require.Equal(t, 27, int(packet[0]>>3), "20 ms superwideband CELT")
+				samples, decodeErr := decoder.DecodeToFloat32(packet[:n], decoded)
+				require.NoError(t, decodeErr)
+				require.Equal(t, frame, samples)
+			}
+
+			// Measure the tone in each channel after overlap and prediction
+			// have warmed up. This catches swapped channels and half gain.
+			for ch := range tc.channels {
+				var re, im float64
+				for i := range frame {
+					phase := 2 * math.Pi * frequencies[ch] * float64(i) / rate
+					sin, cos := math.Sincos(phase)
+					x := float64(decoded[i*tc.channels+ch])
+					re += x * cos
+					im += x * sin
+				}
+				assert.InDelta(t, 16000.0/32768, 2*math.Hypot(re, im)/frame, 0.12)
+			}
+			assert.Zero(t, testing.AllocsPerRun(10, func() {
+				_, err = encInt16.EncodeInt16(s16, packet)
+			}))
+			require.NoError(t, err)
+			require.NoError(t, enc.SetBandwidth(BandwidthFullband))
+			assert.Equal(t, BandwidthSuperwideband, enc.autoSelectBandwidth())
+			require.NoError(t, enc.SetBandwidth(BandwidthWideband))
+			assert.Equal(t, BandwidthWideband, enc.autoSelectBandwidth())
+		})
+	}
+}
+
 func TestEncodeFloat32StereoRoundTrip(t *testing.T) {
 	encoder, err := NewEncoder(WithChannels(2))
 	require.NoError(t, err)
@@ -915,7 +999,7 @@ func TestApplyStereoFadeCollapsesToMono(t *testing.T) {
 	// Width zero on both ends means every sample pair becomes its own average.
 	left := []float32{1, 1, 1, 1}
 	right := []float32{-1, -1, -1, -1}
-	applyStereoFade(left, right, 0, 0, nil)
+	applyStereoFade(left, right, 0, 0, nil, 1)
 	for i := range left {
 		assert.InDelta(t, 0, left[i], 1e-6, "sample %d", i)
 		assert.InDelta(t, 0, right[i], 1e-6, "sample %d", i)
@@ -927,7 +1011,7 @@ func TestApplyStereoFadeFullWidthIsIdentity(t *testing.T) {
 	right := []float32{-0.5, 0.25, 0, 0.75}
 	wantL := append([]float32(nil), left...)
 	wantR := append([]float32(nil), right...)
-	applyStereoFade(left, right, 1, 1, nil)
+	applyStereoFade(left, right, 1, 1, nil, 1)
 	assert.Equal(t, wantL, left)
 	assert.Equal(t, wantR, right)
 }
@@ -938,7 +1022,7 @@ func TestApplyStereoFadeCrossfadesOverOverlap(t *testing.T) {
 	window := []float32{0, 1}
 	left := []float32{1, 1, 1}
 	right := []float32{-1, -1, -1}
-	applyStereoFade(left, right, 1, 0, window)
+	applyStereoFade(left, right, 1, 0, window, 1)
 	assert.InDelta(t, 1, left[0], 1e-6, "overlap starts at the previous width")
 	assert.InDelta(t, 0, left[1], 1e-6, "overlap ends at the new width")
 	assert.InDelta(t, 0, left[2], 1e-6, "past the overlap the new width applies")
@@ -1067,6 +1151,23 @@ func BenchmarkEncode(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		if _, err := enc.Encode(in, out); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEncodeInt16Mono24kHz(b *testing.B) {
+	enc, err := NewEncoder(WithSampleRate(24000))
+	require.NoError(b, err)
+	pcm := make([]int16, 480)
+	for i := range pcm {
+		pcm[i] = int16(16000 * math.Sin(2*math.Pi*440*float64(i)/24000))
+	}
+	packet := make([]byte, 256)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := enc.EncodeInt16(pcm, packet); err != nil {
 			b.Fatal(err)
 		}
 	}

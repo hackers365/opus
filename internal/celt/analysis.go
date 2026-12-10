@@ -45,6 +45,7 @@ type analysisState struct {
 
 type analysisResult struct {
 	frameSampleCount int
+	inputSampleCount int
 	info             frameSideInfo
 	mdct             [2][]float32
 	logBandAmp       [2][maxBands]float32
@@ -219,6 +220,16 @@ func transformChannels(
 				return errInvalidFrameSize
 			}
 		}
+		if res.inputSampleCount != res.frameSampleCount {
+			// Zero insertion halves baseband amplitude and mirrors the
+			// spectrum above the input Nyquist frequency. Short transforms
+			// are interleaved by bin, so the same cutoff applies to both.
+			bins := res.mdct[ch]
+			for i := range res.inputSampleCount {
+				bins[i] *= 2
+			}
+			clear(bins[res.inputSampleCount:])
+		}
 		res.logBandAmp[ch] = computeBandLogAmp(res.mdct[ch], lm, startBand, endBand)
 	}
 
@@ -246,7 +257,7 @@ func applyTransientPatch(
 }
 
 func analyzeFrame(
-	mode *Mode, pcm [][]float32, srcs [2][]float32, startBand, endBand int,
+	mode *Mode, pcm [][]float32, inputSamples int, srcs [2][]float32, startBand, endBand int,
 	state *analysisState, mdctScratch *forwardMDCTScratch, fftScratch *[]complex32,
 	transient bool,
 	prefilterEnabled bool, prefilterPeriod int, prefilterGain float32, prefilterTapset int,
@@ -260,6 +271,7 @@ func analyzeFrame(
 	useShortBlocks := transient && lm > 0
 	res := analysisResult{
 		frameSampleCount: len(pcm[0]),
+		inputSampleCount: inputSamples,
 		info: frameSideInfo{
 			lm:             lm,
 			startBand:      startBand,

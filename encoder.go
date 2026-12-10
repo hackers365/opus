@@ -47,9 +47,7 @@ const (
 	minBitrate     = 6000
 	maxBitrate     = 510000
 	frame20msNS    = 20000000
-	// encodeFrameSamples is the one frame length the public encode path takes,
-	// and encodeMaxChannels the widest layout, so together they bound its
-	// per-frame working buffers.
+	// The largest 20 ms input and widest layout bound the working buffers.
 	encodeFrameSamples = celtSampleRate * frame20msNS / 1000000000
 	encodeMaxChannels  = 2
 )
@@ -123,11 +121,11 @@ type Encoder struct {
 // construction time rather than at first encode.
 type EncoderOption func(*Encoder) error
 
-// WithSampleRate sets the input sample rate in Hz. The current encoder only
-// supports 48 kHz (the CELT internal rate).
+// WithSampleRate selects 24000 or 48000 Hz for the CELT encoder.
+// EncodeSILK takes its input rate from its bandwidth argument.
 func WithSampleRate(rate int) EncoderOption {
 	return func(e *Encoder) error {
-		if rate != celtSampleRate {
+		if rate != celtSampleRate/2 && rate != celtSampleRate {
 			return errInvalidSampleRate
 		}
 		e.sampleRate = rate
@@ -213,9 +211,9 @@ func WithConstrainedVBR(cvbr bool) EncoderOption {
 	}
 }
 
-// WithBandwidth sets the encoder bandwidth explicitly (Narrowband through
-// Fullband; Mediumband is SILK-only and not supported here). Use
-// WithMaxBandwidth instead to cap auto-selection rather than fixing it.
+// WithBandwidth requests a CELT bandwidth from Narrowband through Fullband
+// (except Mediumband). A 24 kHz input caps the coded bandwidth at Superwideband.
+// WithMaxBandwidth caps automatic selection.
 func WithBandwidth(bw Bandwidth) EncoderOption {
 	return func(e *Encoder) error {
 		if bw == BandwidthAuto {
@@ -255,9 +253,8 @@ func WithMaxBandwidth(bw Bandwidth) EncoderOption {
 // NewEncoder creates a new Opus encoder with the supplied options.
 //
 // Defaults: 48 kHz, mono, 24 kbit/s, complexity 5. Pass options to override
-// any of these. The current implementation supports 48 kHz, 1 or 2 channels,
-// 20 ms CELT-only packets, plus SILK-only encoding via EncodeSILK. Transient
-// detection is a follow-up.
+// any of these. Encode, EncodeInt16, and EncodeFloat32 produce 20 ms CELT packets from
+// 24 or 48 kHz mono or stereo PCM. EncodeSILK produces SILK-only packets.
 func NewEncoder(opts ...EncoderOption) (*Encoder, error) {
 	encoder := &Encoder{
 		celtEncoder:    celt.NewEncoder(),
@@ -380,7 +377,7 @@ func (e *Encoder) MaxBandwidth() Bandwidth { return e.maxBandwidth }
 
 // Encode encodes S16LE PCM into a single Opus packet.
 //
-// The input must contain exactly one 20 ms mono 48 kHz frame.
+// The input must contain one interleaved 20 ms frame at the configured rate.
 func (e *Encoder) Encode(in []byte, out []byte) (int, error) {
 	if len(in)%2 != 0 {
 		return 0, fmt.Errorf("%w: s16le length %d not a multiple of 2", errInvalidInputLength, len(in))
@@ -400,11 +397,26 @@ func (e *Encoder) Encode(in []byte, out []byte) (int, error) {
 	return e.EncodeFloat32(pcm, out)
 }
 
+// EncodeInt16 encodes one interleaved 20 ms frame of signed 16-bit PCM at
+// the configured sample rate into out. It returns the packet length in bytes.
+func (e *Encoder) EncodeInt16(in []int16, out []byte) (int, error) {
+	expectedSamples := e.frameSampleCount() * e.channels
+	if len(in) != expectedSamples {
+		return 0, fmt.Errorf("%w: got %d samples, want %d", errInvalidFrameSize, len(in), expectedSamples)
+	}
+	pcm := e.scratch.pcm[:len(in)]
+	for i, sample := range in {
+		pcm[i] = float32(sample) / 32768
+	}
+
+	return e.EncodeFloat32(pcm, out)
+}
+
 // EncodeFloat32 encodes float PCM into a single Opus packet.
 //
-// The input must contain one 20 ms 48 kHz frame.
+// The input must contain one interleaved 20 ms frame at the configured rate.
 func (e *Encoder) EncodeFloat32(in []float32, out []byte) (int, error) {
-	if e.sampleRate != celtSampleRate {
+	if e.sampleRate != celtSampleRate/2 && e.sampleRate != celtSampleRate {
 		return 0, errInvalidSampleRate
 	}
 
@@ -413,9 +425,6 @@ func (e *Encoder) EncodeFloat32(in []float32, out []byte) (int, error) {
 		return 0, fmt.Errorf("%w: got %d samples, want %d", errInvalidFrameSize, len(in), frameSamples*e.channels)
 	}
 
-	channels := e.splitChannels(in, e.channels, frameSamples)
-	e.narrowStereo(channels)
-
 	frameBytes := e.frameBytes()
 	if frameBytes <= 0 || frameBytes > maxOpusFrameSize {
 		return 0, fmt.Errorf("%w: %d", errInvalidFrameByteBudget, frameBytes)
@@ -423,6 +432,8 @@ func (e *Encoder) EncodeFloat32(in []float32, out []byte) (int, error) {
 	if len(out) < frameBytes+tocHeaderBytes {
 		return 0, errOutBufferTooSmall
 	}
+	channels := e.splitChannels(in, e.channels, frameSamples)
+	e.narrowStereo(channels)
 	out[0] = byte(e.tocHeader())
 	bw := e.autoSelectBandwidth()
 	startBand, endBand, err := e.celtEncoder.Mode().BandRangeForSampleRate(bw.SampleRate())
@@ -577,8 +588,12 @@ func (e *Encoder) equivRate() int {
 // autoSelectBandwidth selects the best bandwidth for the current bitrate,
 // clamped to maxBandwidth. Returns the effective bandwidth to use for encoding.
 func (e *Encoder) autoSelectBandwidth() Bandwidth {
+	inputLimit := BandwidthFullband
+	if e.sampleRate == celtSampleRate/2 {
+		inputLimit = BandwidthSuperwideband
+	}
 	if e.bandwidth != BandwidthAuto {
-		return e.bandwidth
+		return min(e.bandwidth, inputLimit)
 	}
 	// Thresholds based on libopus voice defaults.
 	// NB↔WB: 9000 bps, WB↔SWB: 13500 bps, SWB↔FB: 14000 bps.
@@ -594,11 +609,7 @@ func (e *Encoder) autoSelectBandwidth() Bandwidth {
 	default:
 		bw = BandwidthFullband
 	}
-	if bw > e.maxBandwidth {
-		bw = e.maxBandwidth
-	}
-
-	return bw
+	return min(bw, e.maxBandwidth, inputLimit)
 }
 
 // splitChannels splits interleaved PCM into per-channel slices.
@@ -634,7 +645,7 @@ func (e *Encoder) frameBytes() int {
 }
 
 func (e *Encoder) frameSampleCount() int {
-	return int(int64(celtSampleRate) * frame20msNS / 1000000000)
+	return int(int64(e.sampleRate) * frame20msNS / 1000000000)
 }
 
 const (
@@ -683,12 +694,12 @@ func stereoWidthQ14(equivRate int) int {
 // so the change does not land as a step. Mirrors libopus stereo_fade
 // (src/opus_encoder.c). At low bitrates the side channel is not worth its bits,
 // and narrowing it beats letting the allocator starve both channels.
-func applyStereoFade(left, right []float32, prevWidth, width float32, window []float32) {
+func applyStereoFade(left, right []float32, prevWidth, width float32, window []float32, stride int) {
 	g1 := 1 - prevWidth
 	g2 := 1 - width
-	overlap := min(len(window), len(left))
+	overlap := min(len(window)/stride, len(left))
 	for i := range overlap {
-		w := window[i] * window[i]
+		w := window[i*stride] * window[i*stride]
 		g := w*g2 + (1-w)*g1
 		diff := 0.5 * (left[i] - right[i]) * g
 		left[i] -= diff
@@ -712,7 +723,7 @@ func (e *Encoder) narrowStereo(channels [][]float32) {
 		applyStereoFade(
 			channels[0], channels[1],
 			float32(e.stereoWidth)/stereoWidthFull, float32(width)/stereoWidthFull,
-			celt.OverlapWindow(),
+			celt.OverlapWindow(), celtSampleRate/e.sampleRate,
 		)
 	}
 	e.stereoWidth = width

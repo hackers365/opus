@@ -851,7 +851,7 @@ func (e *Encoder) newBandState(
 	return state
 }
 
-// EncodeFrame encodes one CELT frame from float PCM into dst.
+// EncodeFrame encodes one 20 ms CELT frame from 24 or 48 kHz float PCM into dst.
 // It returns the number of bytes written. dst must be at least frameBytes long.
 //
 //nolint:cyclop // The frame encoder mirrors RFC 6716 flow and is intentionally linear.
@@ -863,8 +863,12 @@ func (e *Encoder) EncodeFrame(pcm [][]float32, dst []byte, frameBytes, startBand
 		return 0, errInvalidChannelCount
 	}
 	frameSamples := shortBlockSampleCount << e.mode.MaxLM()
+	inputSamples := len(pcm[0])
+	if inputSamples != frameSamples && inputSamples != frameSamples/2 {
+		return 0, errInvalidFrameSize
+	}
 	for ch := range pcm {
-		if len(pcm[ch]) != frameSamples {
+		if len(pcm[ch]) != inputSamples {
 			return 0, errInvalidFrameSize
 		}
 	}
@@ -876,6 +880,21 @@ func (e *Encoder) EncodeFrame(pcm [][]float32, dst []byte, frameBytes, startBand
 	}
 	if len(dst) < frameBytes {
 		return 0, errDstTooSmall
+	}
+
+	// CELT analyses a 48 kHz grid. For half-rate input, insert zeros in
+	// the encoder's existing pre-emphasis buffers. transformChannels
+	// recovers the baseband after the MDCT, as in libopus compute_mdcts.
+	var expanded [2][]float32
+	if inputSamples != frameSamples {
+		for ch, samples := range pcm {
+			buf := e.analysis.preScratch[ch][:frameSamples]
+			for i, sample := range samples {
+				buf[2*i], buf[2*i+1] = sample, 0
+			}
+			expanded[ch] = buf
+		}
+		pcm = expanded[:len(pcm)]
 	}
 
 	e.rangeEncoder.Init()
@@ -897,7 +916,7 @@ func (e *Encoder) EncodeFrame(pcm [][]float32, dst []byte, frameBytes, startBand
 	// libopus gates the last-chance transient check on complexity>=5
 	// (celt_encoder.c:2216).
 	analysis, patched, err := analyzeFrame(
-		e.mode, pcm, srcs, startBand, endBand, &e.analysis, &e.mdctScratch, &e.fftScratch,
+		e.mode, pcm, inputSamples, srcs, startBand, endBand, &e.analysis, &e.mdctScratch, &e.fftScratch,
 		transient,
 		prefilterEnabled, pitchPeriod, prefilterGain, prefilterTapset,
 		e.previousLogE, e.complexity >= 5,
