@@ -221,12 +221,12 @@ func transformChannels(
 			}
 		}
 		if res.inputSampleCount != res.frameSampleCount {
-			// Zero insertion halves baseband amplitude and mirrors the
+			// Zero insertion scales baseband amplitude and mirrors the
 			// spectrum above the input Nyquist frequency. Short transforms
 			// are interleaved by bin, so the same cutoff applies to both.
 			bins := res.mdct[ch]
 			for i := range res.inputSampleCount {
-				bins[i] *= 2
+				bins[i] *= float32(res.frameSampleCount / res.inputSampleCount)
 			}
 			clear(bins[res.inputSampleCount:])
 		}

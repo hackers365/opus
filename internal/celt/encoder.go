@@ -214,6 +214,23 @@ func (e *Encoder) encodeCoarseEnergy(info *frameSideInfo, targetLogE [2][maxBand
 			oldEnergy := max(float32(-9), e.previousLogE[channel][band])
 			predicted := coef*oldEnergy + previousBandPrediction[channel]
 			q := quantizeCoarseEnergyDelta(targetLogE[channel][band] - predicted)
+			if info.lm == 0 {
+				// Reserve bits for the remaining single-bin bands and their signs.
+				if band != info.startBand {
+					left := int(info.totalBits) - int(e.rangeEncoder.Tell()) - 3*info.channelCount*(info.endBand-band)
+					if left < 24 {
+						q = min(q, 1)
+					}
+					if left < 16 {
+						q = max(q, -1)
+					}
+				}
+				// Limit the decay of a single-bin energy estimate near a spectral null.
+				bound := max(float32(-28), e.previousLogE[channel][band]) - min(float32(16), float32(info.totalBits)/float32(8*info.channelCount))
+				if q < 0 && targetLogE[channel][band] < bound {
+					q = min(0, q+int(bound-targetLogE[channel][band]))
+				}
+			}
 			qEncoded := e.encodeCoarseEnergyDelta(info, probModel[:], band, q)
 			qf := float32(qEncoded)
 			energy := predicted + qf
@@ -856,15 +873,24 @@ func (e *Encoder) newBandState(
 //
 //nolint:cyclop // The frame encoder mirrors RFC 6716 flow and is intentionally linear.
 func (e *Encoder) EncodeFrame(pcm [][]float32, dst []byte, frameBytes, startBand, endBand int) (int, error) {
+	stride := 1
+	if len(pcm) > 0 && len(pcm[0]) == 480 {
+		stride = 2
+	}
+	return e.EncodeFrameAtStride(pcm, dst, frameBytes, startBand, endBand, stride)
+}
+
+// EncodeFrameAtStride analyzes samples spaced stride ticks apart on the 48 kHz grid.
+func (e *Encoder) EncodeFrameAtStride(pcm [][]float32, dst []byte, frameBytes, startBand, endBand, stride int) (int, error) {
 	if e.Mode() == nil {
 		e.mode = DefaultMode()
 	}
 	if len(pcm) != 1 && len(pcm) != 2 {
 		return 0, errInvalidChannelCount
 	}
-	frameSamples := shortBlockSampleCount << e.mode.MaxLM()
 	inputSamples := len(pcm[0])
-	if inputSamples != frameSamples && inputSamples != frameSamples/2 {
+	frameSamples := inputSamples * stride
+	if _, err := e.mode.LMForFrameSampleCount(frameSamples); err != nil {
 		return 0, errInvalidFrameSize
 	}
 	for ch := range pcm {
@@ -882,15 +908,16 @@ func (e *Encoder) EncodeFrame(pcm [][]float32, dst []byte, frameBytes, startBand
 		return 0, errDstTooSmall
 	}
 
-	// CELT analyses a 48 kHz grid. For half-rate input, insert zeros in
+	// CELT analyses a 48 kHz grid. For lower input rates, insert zeros in
 	// the encoder's existing pre-emphasis buffers. transformChannels
 	// recovers the baseband after the MDCT, as in libopus compute_mdcts.
 	var expanded [2][]float32
 	if inputSamples != frameSamples {
 		for ch, samples := range pcm {
 			buf := e.analysis.preScratch[ch][:frameSamples]
+			clear(buf)
 			for i, sample := range samples {
-				buf[2*i], buf[2*i+1] = sample, 0
+				buf[stride*i] = sample
 			}
 			expanded[ch] = buf
 		}

@@ -22,7 +22,7 @@ func TestNewEncoder(t *testing.T) {
 	assert.Equal(t, 1, encoder.channels)
 	assert.Equal(t, defaultBitrate, encoder.bitrate)
 
-	_, err = NewEncoder(WithSampleRate(16000))
+	_, err = NewEncoder(WithSampleRate(44100))
 	assert.ErrorIs(t, err, errInvalidSampleRate)
 
 	encoder, err = NewEncoder(WithChannels(2))

@@ -670,6 +670,7 @@ func quantBandStereo(
 	qalloc := int(state.rangeEncoder.TellFrac()) - tell
 	bandBits -= qalloc
 
+	originalFill := fill
 	delta := 0
 	imid := 0
 	iside := 0
@@ -693,6 +694,34 @@ func quantBandStereo(
 	sideBits := bandBits - midBits
 	*remainingBits -= qalloc
 
+	if n == 2 {
+		// The second vector is orthogonal to the first. RFC 6716 4.3.4.5
+		// codes its orientation with one raw bit instead of a second PVQ index.
+		primary, orthogonal := x, y
+		if itheta > 8192 {
+			primary, orthogonal = y, x
+		}
+		sign := float32(1)
+		if itheta != 0 && itheta != 16384 {
+			negative := primary[0]*orthogonal[1] < primary[1]*orthogonal[0]
+			state.rangeEncoder.EncodeRawBits(1, uint32(boolIndex(negative)))
+			if negative {
+				sign = -1
+			}
+			bandBits -= 1 << bitResolution
+			*remainingBits -= 1 << bitResolution
+		}
+		mask := quantBandMono(band, primary, n, bandBits, spread, blocks, tfChange, lowband, remainingBits, lm, nil, 0, 1, lowbandScratch, originalFill, state, yScratch[0], yFloatScratch[0], absXScratch[0], signScratch[0], cwrsScratch)
+		orthogonal[0], orthogonal[1] = -sign*primary[1], sign*primary[0]
+		for i := range n {
+			m, s := mid*x[i], side*y[i]
+			x[i], y[i] = m-s, m+s
+			if invert {
+				y[i] = -y[i]
+			}
+		}
+		return mask
+	}
 	rebalance := *remainingBits
 	if midBits >= sideBits {
 		collapseMask := quantBandMono(
@@ -709,9 +738,7 @@ func quantBandStereo(
 			nil, remainingBits, lm, nil, 0, gain*side, nil, fill>>blocks, state,
 			yScratch[1], yFloatScratch[1], absXScratch[1], signScratch[1], cwrsScratch,
 		)
-		if n != 2 {
-			stereoMerge(x, y, mid, n)
-		}
+		stereoMerge(x, y, mid, n)
 		if invert {
 			for i := range n {
 				y[i] = -y[i]
@@ -735,9 +762,7 @@ func quantBandStereo(
 		lowband, remainingBits, lm, nil, 0, 1, lowbandScratch, fill, state,
 		yScratch[0], yFloatScratch[0], absXScratch[0], signScratch[0], cwrsScratch,
 	)
-	if n != 2 {
-		stereoMerge(x, y, mid, n)
-	}
+	stereoMerge(x, y, mid, n)
 	if invert {
 		for i := range n {
 			y[i] = -y[i]

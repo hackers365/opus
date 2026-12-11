@@ -450,7 +450,7 @@ func parsePacketFramesCode3(in []byte, tocHeader tableOfContentsHeader, frames [
 	}
 
 	// [R5] Total audio duration in a packet is capped at 120 ms.
-	if int(frameCount)*tocHeader.configuration().frameDuration().nanoseconds() > maxOpusPacketDurationNanosecond {
+	if int(frameCount) > maxOpusPacketDurationNanosecond/tocHeader.configuration().frameDuration().nanoseconds() {
 		return nil, fmt.Errorf("%w: packet duration exceeds 120 ms", errMalformedPacket)
 	}
 

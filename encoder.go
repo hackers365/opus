@@ -111,6 +111,8 @@ type Encoder struct {
 	silkDCBlockMem float32
 	stereoWidth    int
 	scratch        encodeScratch
+	packetizer     Repacketizer
+	packetScratch  [maxOpusFrameSize + 1]byte
 }
 
 // EncoderOption configures an Encoder during construction.
@@ -121,11 +123,13 @@ type Encoder struct {
 // construction time rather than at first encode.
 type EncoderOption func(*Encoder) error
 
-// WithSampleRate selects 24000 or 48000 Hz for the CELT encoder.
+// WithSampleRate selects 8000, 12000, 16000, 24000 or 48000 Hz for the CELT encoder.
 // EncodeSILK takes its input rate from its bandwidth argument.
 func WithSampleRate(rate int) EncoderOption {
 	return func(e *Encoder) error {
-		if rate != celtSampleRate/2 && rate != celtSampleRate {
+		switch rate {
+		case 8000, 12000, 16000, 24000, 48000:
+		default:
 			return errInvalidSampleRate
 		}
 		e.sampleRate = rate
@@ -254,7 +258,7 @@ func WithMaxBandwidth(bw Bandwidth) EncoderOption {
 //
 // Defaults: 48 kHz, mono, 24 kbit/s, complexity 5. Pass options to override
 // any of these. Encode, EncodeInt16, and EncodeFloat32 produce 20 ms CELT packets from
-// 24 or 48 kHz mono or stereo PCM. EncodeSILK produces SILK-only packets.
+// mono or stereo PCM at the configured rate. EncodePacket also accepts 2.5, 5, 10, 40 and 60 ms. EncodeSILK produces SILK-only packets.
 func NewEncoder(opts ...EncoderOption) (*Encoder, error) {
 	encoder := &Encoder{
 		celtEncoder:    celt.NewEncoder(),
@@ -404,28 +408,22 @@ func (e *Encoder) EncodeInt16(in []int16, out []byte) (int, error) {
 	if len(in) != expectedSamples {
 		return 0, fmt.Errorf("%w: got %d samples, want %d", errInvalidFrameSize, len(in), expectedSamples)
 	}
-	pcm := e.scratch.pcm[:len(in)]
-	for i, sample := range in {
-		pcm[i] = float32(sample) / 32768
-	}
-
-	return e.EncodeFloat32(pcm, out)
+	return e.encodeIntFrame(in, out, 3)
 }
 
 // EncodeFloat32 encodes float PCM into a single Opus packet.
 //
 // The input must contain one interleaved 20 ms frame at the configured rate.
 func (e *Encoder) EncodeFloat32(in []float32, out []byte) (int, error) {
-	if e.sampleRate != celtSampleRate/2 && e.sampleRate != celtSampleRate {
-		return 0, errInvalidSampleRate
+	if e.channels == 0 || len(in) != e.frameSampleCount()*e.channels {
+		return 0, errInvalidFrameSize
 	}
+	return e.encodeFloatFrame(in, out, 3)
+}
 
-	frameSamples := e.frameSampleCount()
-	if len(in) != frameSamples*e.channels {
-		return 0, fmt.Errorf("%w: got %d samples, want %d", errInvalidFrameSize, len(in), frameSamples*e.channels)
-	}
-
-	frameBytes := e.frameBytes()
+func (e *Encoder) encodeFloatFrame(in []float32, out []byte, lm int) (int, error) {
+	frameSamples := len(in) / e.channels
+	frameBytes := e.payloadBudget(lm)
 	if frameBytes <= 0 || frameBytes > maxOpusFrameSize {
 		return 0, fmt.Errorf("%w: %d", errInvalidFrameByteBudget, frameBytes)
 	}
@@ -434,8 +432,13 @@ func (e *Encoder) EncodeFloat32(in []float32, out []byte) (int, error) {
 	}
 	channels := e.splitChannels(in, e.channels, frameSamples)
 	e.narrowStereo(channels)
-	out[0] = byte(e.tocHeader())
 	bw := e.autoSelectBandwidth()
+	// A 2.5 ms frame has one eighth of a 20 ms packet's bit budget.
+	// Limit automatic bandwidth when band energy would displace the shape bits.
+	if lm == 0 && e.bandwidth == BandwidthAuto && frameBytes < 14*e.channels {
+		bw = BandwidthNarrowband
+	}
+	out[0] = byte(e.tocHeader(bw)) - byte((3-lm)<<3)
 	startBand, endBand, err := e.celtEncoder.Mode().BandRangeForSampleRate(bw.SampleRate())
 	if err != nil {
 		return 0, err
@@ -447,7 +450,7 @@ func (e *Encoder) EncodeFloat32(in []float32, out []byte) (int, error) {
 	if !e.vbr && len(payload) > frameBytes {
 		payload = payload[:frameBytes]
 	}
-	n, err := e.celtEncoder.EncodeFrame(channels, payload, frameBytes, startBand, endBand)
+	n, err := e.celtEncoder.EncodeFrameAtStride(channels, payload[:min(len(payload), maxOpusFrameSize)], frameBytes, startBand, endBand, celtSampleRate/e.sampleRate)
 	if err != nil {
 		return 0, err
 	}
@@ -549,8 +552,7 @@ func applySILKDCBlock(pcm []int16, sampleRate int, mem *float32) []int16 {
 	return out
 }
 
-func (e *Encoder) tocHeader() tableOfContentsHeader {
-	bw := e.autoSelectBandwidth()
+func (e *Encoder) tocHeader(bw Bandwidth) tableOfContentsHeader {
 	var config int
 	switch bw {
 	case BandwidthNarrowband:
@@ -589,7 +591,12 @@ func (e *Encoder) equivRate() int {
 // clamped to maxBandwidth. Returns the effective bandwidth to use for encoding.
 func (e *Encoder) autoSelectBandwidth() Bandwidth {
 	inputLimit := BandwidthFullband
-	if e.sampleRate == celtSampleRate/2 {
+	switch e.sampleRate {
+	case 8000:
+		inputLimit = BandwidthNarrowband
+	case 12000, 16000:
+		inputLimit = BandwidthWideband
+	case 24000:
 		inputLimit = BandwidthSuperwideband
 	}
 	if e.bandwidth != BandwidthAuto {
@@ -636,12 +643,9 @@ func (e *Encoder) splitChannels(in []float32, numChannels, frameSamples int) [][
 // tocHeaderBytes is the single table-of-contents byte every packet starts with.
 const tocHeaderBytes = 1
 
-// frameBytes returns the CELT payload budget. The packet carries a TOC byte in
-// front of it, so the payload gets one byte less than the frame's share of the
-// bitrate — otherwise every packet overshoots the target by a byte, which is
-// 400 bps at 20 ms.
-func (e *Encoder) frameBytes() int {
-	return int(int64(e.bitrate)*frame20msNS/1000000000/8) - tocHeaderBytes
+// payloadBudget reserves one TOC byte per coding frame.
+func (e *Encoder) payloadBudget(lm int) int {
+	return max(1, int(int64(e.bitrate)*(120<<lm)/(48000*8))-1)
 }
 
 func (e *Encoder) frameSampleCount() int {
